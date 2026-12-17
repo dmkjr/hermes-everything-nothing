@@ -4,14 +4,13 @@
  * Template Studio and Design Brief live in the settings page. After a turn
  * finishes, the composer strip polls this plugin's Python backend (through
  * `ctx.rest`, which routes to the right backend and carries auth) for an
- * AI-generated follow-up and shows it as ghost text inside the empty
- * composer. Right Arrow accepts the suggestion through the SDK's
- * `host.composer`; Option+Left/Right cycles ranked choices. When the
+ * ranked follow-up shown below the composer. The strip, registered
+ * shortcut and palette use host.composer.insertText. When the
  * suggestion could not be generated, a muted note says why instead.
  */
 
 import { atom, cn, Codicon, haptic, host, KEYBINDS_AREA, PALETTE_AREA, Tip, usePluginI18n, useQuery, useValue } from '@hermes/plugin-sdk'
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useState } from 'react'
 import { jsx, jsxs } from 'react/jsx-runtime'
 
 const ID = 'everything-nothing'
@@ -72,7 +71,7 @@ function dismissOnServer(storedId) {
   pluginCtx.rest(`/dismiss?session_id=${encodeURIComponent(storedId)}`, { method: 'POST' }).catch(() => {})
 }
 
-// ── actions (ghost accept, keybind, palette) ─────────────────────────────
+// ── actions (strip, keybind, palette) ─────────────────────────────
 
 function finish(entry) {
   $handled.set(entry.handledKey)
@@ -121,78 +120,42 @@ function dismissVisibleSuggestion() {
 const rowClass = 'flex min-w-0 items-center justify-start'
 const closeClass = 'ml-1 shrink-0 rounded-full p-0.5 opacity-50 hover:opacity-100'
 
-const ghostAttribute = 'data-next-prompt-ghost'
-const ghostStyle = `
-[data-slot="composer-rich-input"][contenteditable="true"][data-empty][data-next-prompt-ghost]::before {
-  content: attr(data-next-prompt-ghost);
-}
-`
+function SuggestionRow({ suggestion, handledKey, index, count }) {
+  const t = usePluginI18n(ID)
+  const active = () => current()?.handledKey === handledKey
+  const cycle = step => {
+    if (active()) $choice.set({ handledKey, index: (index + step + count) % count })
+  }
 
-function InlineSuggestion({ suggestion, handledKey, index, count }) {
-  const anchor = useRef(null)
-
-  useEffect(() => {
-    // Scope to this contribution's composer, including when other chats or
-    // message editors are mounted in the same window.
-    const dock = anchor.current?.closest('[data-slot="composer-dock"]')
-    const editor = dock?.querySelector('[data-slot="composer-surface"] [data-slot="composer-rich-input"]')
-    if (!editor) return
-
-    const preview = count > 1 ? `${suggestion.text}   ·   ${index + 1}/${count} · ⌥←/→` : suggestion.text
-    editor.setAttribute(ghostAttribute, preview)
-
-    function accept(event) {
-      if (
-        event.defaultPrevented || event.repeat ||
-        event.isComposing || event.keyCode === 229 ||
-        event.ctrlKey || event.metaKey || event.shiftKey ||
-        event.target !== editor || document.activeElement !== editor ||
-        !editor.isContentEditable || !editor.hasAttribute('data-empty') ||
-        editor.textContent || editor.getAttribute(ghostAttribute) !== preview
-      ) return
-
-      const entry = current()
-      if (entry?.handledKey !== handledKey || entry.suggestion.text !== suggestion.text) return
-
-      const cycle = event.altKey && count > 1 && ['ArrowLeft', 'ArrowRight'].includes(event.key)
-      const accept = !event.altKey && event.key === 'ArrowRight' && typeof host.composer?.insertText === 'function'
-      if (!cycle && !accept) return
-
-      event.preventDefault()
-      event.stopPropagation()
-      haptic('tap')
-      if (cycle) {
-        const delta = event.key === 'ArrowRight' ? 1 : -1
-        $choice.set({ handledKey, index: (index + delta + count) % count })
-        return
-      }
-      // Commit the dismissal only when the SDK accepted the insertion.
-      void insertIntoComposer(suggestion.text).then(inserted => {
-        if (inserted && current()?.handledKey === handledKey) finish(entry)
+  return jsxs('div', {
+    className: cn(rowClass, 'gap-1.5 text-[0.8125rem] text-(--ui-text-secondary)'),
+    children: [
+      jsx('button', {
+        type: 'button',
+        className: 'min-w-0 truncate rounded-full px-3 py-1 hover:underline',
+        title: suggestion.text,
+        'aria-label': t('useLabel'),
+        'aria-description': suggestion.text,
+        onClick: () => { if (active()) useVisibleSuggestion() },
+        children: suggestion.text
+      }),
+      count > 1 && jsxs('div', {
+        className: 'flex shrink-0 items-center gap-1',
+        children: [
+          jsx('button', { type: 'button', 'aria-label': t('previous'), className: 'px-1', onClick: () => cycle(-1), children: '‹' }),
+          jsx('span', { 'aria-live': 'polite', children: `${index + 1}/${count}` }),
+          jsx('button', { type: 'button', 'aria-label': t('next'), className: 'px-1', onClick: () => cycle(1), children: '›' })
+        ]
+      }),
+      jsx('button', {
+        type: 'button',
+        'aria-label': t('dismiss'),
+        className: closeClass,
+        onClick: () => { if (active()) dismissVisibleSuggestion() },
+        children: jsx(Codicon, { name: 'close', className: 'text-[0.625rem]' })
       })
-    }
-
-    function resetChoice() {
-      if ($choice.get()?.handledKey === handledKey) $choice.set(null)
-    }
-
-    function resetOnSelection() {
-      const selection = document.getSelection?.()
-      if (selection && !selection.isCollapsed && editor.contains(selection.anchorNode)) resetChoice()
-    }
-
-    editor.addEventListener('keydown', accept)
-    editor.addEventListener('input', resetChoice)
-    document.addEventListener?.('selectionchange', resetOnSelection)
-    return () => {
-      editor.removeEventListener('keydown', accept)
-      editor.removeEventListener('input', resetChoice)
-      document.removeEventListener?.('selectionchange', resetOnSelection)
-      editor.removeAttribute(ghostAttribute)
-    }
-  }, [suggestion.text, handledKey, index, count])
-
-  return jsx('style', { ref: anchor, children: ghostStyle })
+    ]
+  })
 }
 
 /** Muted, dismissible note in the pill's place when generation failed. */
@@ -274,7 +237,7 @@ function SuggestionStrip() {
     const index = choice?.handledKey === handledKey && choice.index < options.length ? choice.index : 0
     const selected = { ...suggestion, text: options[index] }
     visible = { storedId, suggestion: selected, handledKey }
-    return jsx(InlineSuggestion, { suggestion: selected, handledKey, index, count: options.length })
+    return jsx(SuggestionRow, { suggestion: selected, handledKey, index, count: options.length })
   }
 
   if (mine(failure)) {
@@ -289,7 +252,7 @@ function SuggestionStrip() {
 // ── settings: suggestions ────────────────────────────────────────────────
 
 const settingsFields = [
-  ['enabled', 'Inline suggestions', 'Preview a reply in the empty composer. Press Right Arrow to accept it.'],
+  ['enabled', 'Composer suggestions', 'Select a reply below the composer to insert it without sending.'],
   ['offer_follow_up_options', 'Offer extra follow-up choices', 'Show up to three follow-up questions when Hermes hasn’t offered a choice. Cycle with Option + Left or Right.'],
   ['local_fallback', 'Use offline fallback', 'Offer available choices when the suggestion model can’t respond.'],
   ['max_context_messages', 'Context messages', 'How many recent messages the suggestion model can use.', 2, 10],
@@ -622,7 +585,7 @@ export default {
       icon: 'sparkle',
       render: () => jsxs('section', { className: toolPanel, children: [
         jsx('h2', { className: 'font-semibold', children: 'Everything Nothing' }),
-        jsx('p', { children: 'Create reusable drafts in Template Studio, prepare UI guidance with Design Brief, and tune inline composer suggestions.' }),
+        jsx('p', { children: 'Create reusable drafts in Template Studio, prepare UI guidance with Design Brief, and tune composer suggestions.' }),
         jsx('p', { children: 'Reply style (Fluff Eater) and suggestion settings live under Suggestions.' })
       ] }),
       children: [
@@ -634,7 +597,8 @@ export default {
 
     ctx.i18n.register({
       en: {
-        tip: 'Click to use this follow-up',
+        previous: 'Previous suggestion',
+        next: 'Next suggestion',
         dismiss: 'Dismiss suggestion',
         useLabel: 'Everything Nothing: use suggestion',
         dismissLabel: 'Everything Nothing: dismiss suggestion',
@@ -654,7 +618,8 @@ export default {
         }
       },
       es: {
-        tip: 'Clic para usar este seguimiento',
+        previous: 'Sugerencia anterior',
+        next: 'Siguiente sugerencia',
         dismiss: 'Descartar sugerencia',
         useLabel: 'Everything Nothing: usar sugerencia',
         dismissLabel: 'Everything Nothing: descartar sugerencia',

@@ -8,18 +8,15 @@ processes: a gateway serving several profiles runs a secondary profile's
 plugin API in that profile's plugin host, while the profile's turns (and
 their hooks) run in the gateway. So the endpoints read and write
 ``store.py``'s SQLite file, never the hook module's memory. The host imports
-this file by path with no package, so ``store.py`` is loaded by path too.
+this file by path with no package, so both shared modules are loaded by path.
 """
 
 
 import hashlib
 import importlib.util
-import re
-import subprocess
 import sys
 import time
 from pathlib import Path
-from urllib.parse import quote
 
 from fastapi import APIRouter, HTTPException, Query
 from pydantic import BaseModel, StrictBool, StrictInt
@@ -27,9 +24,9 @@ from pydantic import BaseModel, StrictBool, StrictInt
 router = APIRouter()
 
 
-def _store():
-    path = Path(__file__).resolve().parents[1] / "store.py"
-    name = "everything_nothing_store_" + hashlib.sha256(str(path).encode("utf-8")).hexdigest()[:12]
+def _load_module(stem):
+    path = Path(__file__).resolve().parents[1] / f"{stem}.py"
+    name = f"everything_nothing_{stem}_" + hashlib.sha256(str(path).encode("utf-8")).hexdigest()[:12]
     module = sys.modules.get(name)
     if module is None:
         spec = importlib.util.spec_from_file_location(name, path)
@@ -37,6 +34,10 @@ def _store():
         spec.loader.exec_module(module)
         sys.modules[name] = module
     return module
+
+
+store = _load_module("store")
+suggestions = _load_module("suggestions")
 
 
 # Plain ``def`` handlers: SQLite is blocking I/O, so FastAPI runs them in a
@@ -47,25 +48,14 @@ def _store():
 def get_suggestion(session_id: str = Query("")):
     """The session's pending suggestion, or, when the last attempt failed,
     the failure kind so the UI can say why."""
-    return _store().get(session_id)
+    return store.get(session_id)
 
 
 @router.post("/dismiss")
 def dismiss_suggestion(session_id: str = Query("")):
     if session_id:
-        _store().clear(session_id)
+        store.clear(session_id)
     return {"ok": True}
-
-
-def _runtime():
-    from hermes_cli.plugins import discover_plugins, get_plugin_manager
-
-    discover_plugins()
-    loaded = get_plugin_manager()._plugins.get("everything-nothing")
-    module = getattr(loaded, "module", None)
-    if module is None or not hasattr(module, "_suggest"):
-        raise HTTPException(503, "Reload Hermes to activate Everything Nothing.")
-    return module
 
 
 def _profile():
@@ -90,81 +80,9 @@ def get_settings():
         main = {"default": main}
     return {
         "profile": _profile(),
-        "settings": _runtime()._get_settings(),
+        "settings": suggestions._get_settings(config=cfg),
         "model": route.get("model") or main.get("default") or main.get("model"),
         "provider": route.get("provider") or "auto",
-    }
-
-
-def _github_get(endpoint: str):
-    import httpx
-    from hermes_cli.github_api import github_token_from_env
-
-    token = github_token_from_env()
-    if not token:
-        # Probe the same host on every manual check so a fresh login works
-        # without restarting Hermes or accidentally using an Enterprise token.
-        try:
-            credential = subprocess.run(
-                ["gh", "auth", "token", "--hostname", "github.com"], timeout=3,
-                stdin=subprocess.DEVNULL, capture_output=True, text=True, check=False,
-            )
-            if credential.returncode == 0:
-                token = credential.stdout.strip()
-        except (OSError, subprocess.SubprocessError):
-            pass
-    if not token:
-        raise HTTPException(409, "Connect GitHub on this Hermes gateway first.")
-    try:
-        response = httpx.get(
-            f"https://api.github.com/{endpoint}",
-            headers={"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json"},
-            timeout=5, follow_redirects=False,
-        )
-    except httpx.RequestError:
-        raise HTTPException(502, "GitHub is temporarily unreachable.") from None
-    if response.status_code == 401:
-        raise HTTPException(409, "Reconnect GitHub on this Hermes gateway.")
-    if response.status_code == 404:
-        raise HTTPException(404, "GitHub could not find a release accessible to this account.")
-    if response.status_code != 200:
-        raise HTTPException(502, "GitHub could not verify the request.")
-    return response.json()
-
-
-@router.get("/github/connection")
-def github_connection():
-    user = _github_get("user")
-    if not isinstance(user.get("login"), str):
-        raise HTTPException(502, "GitHub did not confirm the connection.")
-    return {"connected": True}
-
-
-class ReleaseLookup(BaseModel):
-    owner: str
-    repo: str
-    tag: str
-
-
-_RELEASE_SEGMENT = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,99}")
-_VERSION = re.compile(r"v?[0-9]+(?:\.[0-9]+){1,3}(?:[-+][A-Za-z0-9.+-]+)?")
-
-
-@router.post("/github/release")
-def github_release(request: ReleaseLookup):
-    if not all(_RELEASE_SEGMENT.fullmatch(value) for value in (request.owner, request.repo)):
-        raise HTTPException(422, "Enter a GitHub owner and repository.")
-    if len(request.tag) > 80 or not _VERSION.fullmatch(request.tag):
-        raise HTTPException(422, "Enter a release version tag.")
-    release = _github_get(f"repos/{request.owner}/{request.repo}/releases/tags/{quote(request.tag, safe='')}")
-    if release.get("tag_name") != request.tag or release.get("draft") is not False or not release.get("published_at"):
-        raise HTTPException(404, "GitHub has no published release for this version.")
-    return {
-        "tag": request.tag,
-        "title": str(release.get("name") or request.tag)[:200],
-        "published_at": release["published_at"],
-        "prerelease": release.get("prerelease") is True,
-        "url": f"https://github.com/{request.owner}/{request.repo}/releases/tag/{quote(request.tag, safe='')}",
     }
 
 
@@ -179,7 +97,7 @@ def get_performance():
         "enabled": compression.get("enabled", True),
         "prune_at": compression.get("proactive_prune_tokens", 0),
         "protected_user_messages": compression.get("min_tail_user_messages", 1),
-        "compaction": _runtime().store.compaction_totals(),
+        "compaction": store.compaction_totals(),
     }
 
 
@@ -226,11 +144,22 @@ class SuggestionTest(BaseModel):
 @router.post("/test-suggestion")
 def test_suggestion(request: SuggestionTest):
     _check_profile(request.profile)
-    runtime = _runtime()
+    from hermes_cli.config import load_config_readonly
+
+    settings = suggestions._get_settings(config=load_config_readonly())
+    llm = None
+    if not request.force_fallback:
+        # Same profile-scoped facade as ctx.llm, with the plugin's fixed identity.
+        from agent.plugin_llm import PluginLlm
+
+        llm = PluginLlm(plugin_id="everything-nothing")
     messages = [
         {"role": "user", "content": "Help me choose a drink for a short break."},
         {"role": "assistant", "content": "Would you prefer tea or coffee?"},
     ]
     start = time.perf_counter()
-    result = runtime._suggest(messages, runtime._get_settings(), force_fallback=request.force_fallback, test_model=True)
+    result = suggestions._suggest(
+        messages, settings, llm=llm, task=suggestions.AUX_TASK,
+        force_fallback=request.force_fallback, test_model=True,
+    )
     return {**result, "latency_ms": round((time.perf_counter() - start) * 1000, 2)}

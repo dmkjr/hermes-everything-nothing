@@ -20,6 +20,7 @@ import threading
 import time
 import types
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -300,7 +301,7 @@ class ContextAndCleanTests(unittest.TestCase):
             {"role": "tool", "content": "y" * 5000, "tool_call_id": "2"},
             {"role": "assistant", "content": "Listo: el token expiraba antes de tiempo. Lo corregí en auth.py."},
         ]
-        context = self.m._build_context(history, 4)
+        context = self.m.suggestions._build_context(history, 4)
         self.assertIn("[User]: Arregla el bug del login", context)
         self.assertIn("[Agent]: Listo: el token expiraba", context)
         self.assertNotIn("Voy a revisar los logs", context, "narration between tool calls is dropped")
@@ -310,14 +311,14 @@ class ContextAndCleanTests(unittest.TestCase):
         history = []
         for i in range(5):
             history += [{"role": "user", "content": f"pregunta {i}"}, {"role": "assistant", "content": f"respuesta {i}"}]
-        context = self.m._build_context(history, 4)
+        context = self.m.suggestions._build_context(history, 4)
         self.assertNotIn("pregunta 2", context)
         self.assertIn("pregunta 3", context)
         self.assertTrue(context.endswith("[Agent]: respuesta 4"))
 
     def test_long_reply_keeps_its_ending(self):
         reply = "inicio " + "relleno " * 400 + "¿Quieres que lo despliegue?"
-        context = self.m._build_context([{"role": "user", "content": "hazlo"}, {"role": "assistant", "content": reply}], 4)
+        context = self.m.suggestions._build_context([{"role": "user", "content": "hazlo"}, {"role": "assistant", "content": reply}], 4)
         self.assertIn("¿Quieres que lo despliegue?", context)
         self.assertIn("inicio", context)
         self.assertLess(len(context), 1400)
@@ -327,11 +328,11 @@ class ContextAndCleanTests(unittest.TestCase):
             {"role": "user", "content": [{"type": "text", "text": "mira esta imagen"}, {"type": "image_url", "image_url": {"url": "data:x"}}]},
             {"role": "assistant", "content": "Es un gato."},
         ]
-        self.assertIn("[User]: mira esta imagen", self.m._build_context(history, 4))
+        self.assertIn("[User]: mira esta imagen", self.m.suggestions._build_context(history, 4))
 
     def test_choice_candidates_build_committed_replies(self):
         reply = "Would you prefer to patch the token expiry or restart the service?"
-        options = self.m._choice_candidates(reply)
+        options = self.m.suggestions._choice_candidates(reply)
         self.assertEqual(options, [
             "I’d choose “to patch the token expiry”.",
             "I’d choose “restart the service”.",
@@ -339,26 +340,26 @@ class ContextAndCleanTests(unittest.TestCase):
 
     def test_choice_candidates_from_a_list(self):
         reply = "Which option do you want?\n- Ship today\n- Ship tomorrow\n- Hold"
-        options = self.m._choice_candidates(reply)
+        options = self.m.suggestions._choice_candidates(reply)
         self.assertEqual(len(options), 3)
         self.assertTrue(all(o.startswith("I’d choose “") for o in options))
 
     def test_no_choice_returns_no_candidates(self):
-        self.assertEqual(self.m._choice_candidates("Everything is done."), [])
+        self.assertEqual(self.m.suggestions._choice_candidates("Everything is done."), [])
         # more than four options are too many to rank safely
-        self.assertEqual(self.m._choice_candidates(
+        self.assertEqual(self.m.suggestions._choice_candidates(
             "Choose:\n- A\n- B\n- C\n- D\n- E"), [])
 
     def test_ranked_candidates_maps_numbers_to_text(self):
         candidates = ["one", "two", "three"]
-        self.assertEqual(self.m._ranked_candidates("[2, 1]", candidates), ["two", "one"])
-        self.assertEqual(self.m._ranked_candidates("[]", candidates), [])
+        self.assertEqual(self.m.suggestions._ranked_candidates("[2, 1]", candidates), ["two", "one"])
+        self.assertEqual(self.m.suggestions._ranked_candidates("[]", candidates), [])
 
     def test_ranked_candidates_rejects_bad_output(self):
         # not JSON, out of range, or non-integer -> None (fall back)
-        self.assertIsNone(self.m._ranked_candidates("yes, the first one", ["a", "b"]))
-        self.assertIsNone(self.m._ranked_candidates("[3]", ["a", "b"]))
-        self.assertIsNone(self.m._ranked_candidates("[1.5]", ["a", "b"]))
+        self.assertIsNone(self.m.suggestions._ranked_candidates("yes, the first one", ["a", "b"]))
+        self.assertIsNone(self.m.suggestions._ranked_candidates("[3]", ["a", "b"]))
+        self.assertIsNone(self.m.suggestions._ranked_candidates("[1.5]", ["a", "b"]))
 
 
 class AuthError(Exception):
@@ -457,6 +458,45 @@ class RestApiTests(PluginTestCase):
 
     def get(self, session_id):
         return self.client.get("/api/plugins/everything-nothing/suggestion", params={"session_id": session_id}).json()
+
+    def test_no_github_routes_or_manager_dependency(self):
+        paths = {route.path for route in load_api().router.routes}
+        self.assertFalse(any(path.startswith("/github/") for path in paths))
+        source = (ROOT / "dashboard/plugin_api.py").read_text()
+        for forbidden in ("discover_plugins", "get_plugin_manager", "github_token", "subprocess"):
+            self.assertNotIn(forbidden, source, forbidden)
+
+    def test_settings_use_context_and_reject_profile_switch(self):
+        ctx = types.SimpleNamespace(get_config=lambda key, default: False if key == "enabled" else default)
+        settings = self.modules[0].suggestions._get_settings(ctx)
+        self.assertFalse(settings["enabled"])
+        self.assertEqual(settings["max_context_messages"], 4)
+        with patch("hermes_cli.plugins_state.save_plugin_setting") as save:
+            result = self.client.put("/api/plugins/everything-nothing/settings", json={
+                "profile": "another-profile", "key": "enabled", "value": True,
+            })
+            self.assertEqual(result.status_code, 409)
+            save.assert_not_called()
+
+    def test_dashboard_without_registered_hooks(self):
+        base = "/api/plugins/everything-nothing"
+        entry = {"settings": {"enabled": False}, "config": {"cooldown_seconds": 7}}
+        config = {"plugins": {"entries": {"everything-nothing": entry}}}
+        with patch("hermes_cli.config.load_config_readonly", return_value=config):
+            data = self.client.get(base + "/settings").json()
+            self.assertFalse(data["settings"]["enabled"])
+            self.assertEqual(data["settings"]["cooldown_seconds"], 7)
+            self.assertIn("compaction", self.client.get(base + "/performance").json())
+            request = {"profile": data["profile"], "force_fallback": True}
+            with patch("agent.plugin_llm.PluginLlm.complete") as complete:
+                result = self.client.post(base + "/test-suggestion", json=request)
+                self.assertEqual(result.json()["source"], "fallback")
+                complete.assert_not_called()
+                complete.return_value = types.SimpleNamespace(text="[2, 1]")
+                request["force_fallback"] = False
+                result = self.client.post(base + "/test-suggestion", json=request)
+                self.assertEqual(result.json()["source"], "model")
+                self.assertEqual(complete.call_args.kwargs["task"], "next_prompt")
 
     def test_get_and_dismiss(self):
         module, ctx = self.start(FakeLLM(text="[2, 1]"))

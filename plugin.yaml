@@ -2,7 +2,7 @@ name: everything-nothing
 version: "1.1.0"
 manifest_version: 2
 api_version: 1
-description: "Reusable templates, frontend design briefs, concise replies, and inline reply suggestions in the Hermes Desktop composer."
+description: "Reusable templates, frontend design briefs, concise replies, and reply suggestions below the Hermes Desktop composer."
 author: dmkjr
 license: MIT
 homepage: https://github.com/dmkjr/hermes-everything-nothing
@@ -19,7 +19,7 @@ config_schema:
   enabled:
     type: bool
     default: true
-    description: "Enable or disable inline composer reply suggestions"
+    description: "Enable or disable composer reply suggestions"
   max_context_messages:
     type: int
     default: 4

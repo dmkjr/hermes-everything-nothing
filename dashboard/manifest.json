@@ -1,6 +1,6 @@
 {
   "label": "Everything Nothing",
-  "description": "AI-generated inline reply suggestions in the composer",
+  "description": "Ranked reply suggestions below the composer",
   "icon": "Lightbulb",
   "version": "1.1.0",
   "api": "plugin_api.py",
